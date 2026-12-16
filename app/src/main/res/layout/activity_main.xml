@@ -469,7 +469,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="6dp"
                             android:lineSpacingExtra="2dp"
-                            android:text="RebirthRoot is a Shizuku-based front end for an in-memory Android root chain. It uses the existing Use-After-Rebirth TCP use-after-free CVE-2026-143204 — not a new CVE. The Android 16 / ARM64 port and post-exploitation chain are independent learning work."
+                            android:text="RebirthRoot is a Shizuku-based front end for an in-memory Android root chain. It uses CVE-2026-143204 (Use-After-Rebirth TCP use-after-free). The Android 16 / ARM64 port and post-exploitation chain are built as a learning project."
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp" />
 
