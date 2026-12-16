@@ -69,4 +69,4 @@ The exploit source is compiled with the Android NDK via `exploit/build.sh`.
 
 ## Disclaimer
 
-For learning and research on devices you own. Rooting may void warranty and erase data. Use at your own risk.
+For learning and research on devices you own. Rooting may void warranty. Use at your own risk.
