@@ -1,0 +1,10 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+exploit/pwn_stage
+exploit/root_payload
+app/.cxx/
