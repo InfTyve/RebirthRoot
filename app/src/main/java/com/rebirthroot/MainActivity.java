@@ -24,11 +24,14 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
@@ -36,6 +39,7 @@ import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -59,11 +63,13 @@ import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
 
-    private static final int PASSES = 4;
+    private static final int PASSES = 8;
+    private static final long MIN_BOOT_AGE_MS = 120_000L;
+    private static final String REPO_URL = "https://github.com/xplicit-dev/RebirthRoot";
 
     private static final String EXPLOIT_SCRIPT =
             "# RebirthRoot engine\n" +
-            "$ export REBIRTH_PASSES=4\n" +
+            "$ export REBIRTH_PASSES=" + PASSES + "\n" +
             "$ export REBIRTH_PAYLOAD_PATH=/data/local/tmp/rebirthroot/root_payload\n" +
             "$ export REBIRTH_MARKER_PATH=/data/local/tmp/ROOTED_FLAG\n" +
             "$ export REBIRTH_EXIT_ON_FAIL=1\n" +
@@ -80,14 +86,49 @@ public class MainActivity extends AppCompatActivity {
     private long lastRootProbeAt;
     private String rootStatusDetail = "Detecting root status";
     private boolean rootProbeActive;
+    private boolean rebootRequested;
+    private boolean failedThisBoot;
     private final Runnable rootProbeTicker = new Runnable() {
         @Override
         public void run() {
             if (!rootProbeActive) return;
-            requestRootStatusProbe();
+            if (!runActive && b.homeContainer.getVisibility() == View.VISIBLE) {
+                requestRootStatusProbe();
+            }
             main.postDelayed(this, 2500);
         }
     };
+
+    private final ExecutorService readinessExecutor = Executors.newSingleThreadExecutor();
+    private final Runnable readinessTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!readinessActive) return;
+            if (!runActive && b.homeContainer.getVisibility() == View.VISIBLE) {
+                requestReadinessCheck();
+            }
+            main.postDelayed(this, 1500);
+        }
+    };
+    private boolean readinessActive;
+    private boolean readinessInFlight;
+    private boolean readinessChecked;
+    private float load1 = -1f;
+    private boolean pwnStageAlive;
+    private boolean readyToExploit;
+    private String readinessMessage = "Checking phone readiness…";
+    private final ExecutorService rootTerminalExecutor = Executors.newSingleThreadExecutor();
+    private final StringBuilder rootTerminalBuffer = new StringBuilder();
+    private String rootTerminalDraft = "";
+    private boolean rootTerminalWatcherGuard;
+    private boolean rootTerminalBusy;
+    private boolean rootTerminalScrollPending;
+    private boolean rootTerminalKeyboardWanted;
+    private final Runnable rootTerminalDraftRender = () -> {
+        if (b != null) renderRootTerminal();
+    };
+    private boolean reducingLoad;
+    private boolean handoffInProgress;
 
     private String suManagerId = "auto";
     private String suCustomPackage = "";
@@ -98,8 +139,6 @@ public class MainActivity extends AppCompatActivity {
     private boolean runActive;
     private boolean runDone;
     private boolean runSuccess;
-    private boolean managerStepStarted;
-    private boolean managerStepRunning;
 
     private boolean diagnosticsRequested;
     private String selinuxState = "—";
@@ -119,6 +158,15 @@ public class MainActivity extends AppCompatActivity {
         });
 
         prefs = getSharedPreferences("rebirth", MODE_PRIVATE);
+        long failedBootWall = prefs.getLong("failed_boot_wall", Long.MIN_VALUE);
+        if (failedBootWall != Long.MIN_VALUE) {
+            long nowBootWall = System.currentTimeMillis() - SystemClock.elapsedRealtime();
+            if (Math.abs(nowBootWall - failedBootWall) < 5000L) {
+                failedThisBoot = true;
+            } else {
+                prefs.edit().remove("failed_boot_wall").apply();
+            }
+        }
         suManagerId = prefs.getString("su_manager", "auto");
         if (SuManagerSupport.indexOf(suManagerId) == 0 && !"auto".equals(suManagerId)) {
             suManagerId = "auto";
@@ -132,7 +180,8 @@ public class MainActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (b.terminalContainer.getVisibility() == View.VISIBLE) {
+                if (b.terminalContainer.getVisibility() == View.VISIBLE
+                        || b.rootTerminalContainer.getVisibility() == View.VISIBLE) {
                     showHome();
                 } else {
                     finish();
@@ -152,6 +201,9 @@ public class MainActivity extends AppCompatActivity {
             rootProbeActive = true;
             main.removeCallbacks(rootProbeTicker);
             main.post(rootProbeTicker);
+            readinessActive = true;
+            main.removeCallbacks(readinessTicker);
+            main.post(readinessTicker);
         }
     }
 
@@ -159,6 +211,8 @@ public class MainActivity extends AppCompatActivity {
     protected void onPause() {
         rootProbeActive = false;
         main.removeCallbacks(rootProbeTicker);
+        readinessActive = false;
+        main.removeCallbacks(readinessTicker);
         super.onPause();
     }
 
@@ -208,13 +262,77 @@ public class MainActivity extends AppCompatActivity {
         b.btnSuPick.setOnClickListener(v -> showSuAppPicker());
         b.suCustomRow.setOnClickListener(v -> showSuAppPicker());
         b.btnExploit.setOnClickListener(v -> handleExploitClick());
+        b.btnExploitAnyway.setOnClickListener(v -> confirmExploitAnyway());
+        b.btnReduceLoad.setOnClickListener(v -> reduceCpuLoad());
+        b.btnHandoffRoot.setOnClickListener(v -> assignRootToManager());
         b.btnTerminalBack.setOnClickListener(v -> showHome());
-        b.btnDone.setOnClickListener(v -> showHome());
+        b.btnDone.setOnClickListener(v -> {
+            runDone = false;
+            runSuccess = false;
+            showHome();
+        });
         b.btnCopyLogs.setOnClickListener(v -> copyTerminalLog());
+        b.btnUnrootReboot.setOnClickListener(v -> confirmUnrootAndReboot());
+        b.headerGithub.setOnClickListener(v -> openUrl(REPO_URL));
         b.btnAboutGithub.setOnClickListener(v ->
-                openUrl("https://github.com/xplicit-dev/RebirthRoot"));
+                openUrl(REPO_URL));
         b.aboutRepoText.setOnClickListener(v ->
-                openUrl("https://github.com/xplicit-dev/RebirthRoot"));
+                openUrl(REPO_URL));
+        b.tabHome.setOnClickListener(v -> {
+            if (b.terminalContainer.getVisibility() == View.VISIBLE
+                    || b.rootTerminalContainer.getVisibility() == View.VISIBLE) {
+                showHome();
+            }
+        });
+        b.tabRootTerminal.setOnClickListener(v -> showRootTerminal());
+        b.rootTerminalTyping.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (rootTerminalWatcherGuard) return;
+                rootTerminalDraft = s.toString();
+                main.removeCallbacks(rootTerminalDraftRender);
+                main.postDelayed(rootTerminalDraftRender, 40);
+            }
+        });
+        b.rootTerminalTyping.setOnEditorActionListener((v, actionId, event) -> {
+            submitRootTerminalLine();
+            return true;
+        });
+        b.rootTerminalTyping.setOnKeyListener((v, keyCode, event) -> {
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && (keyCode == KeyEvent.KEYCODE_ENTER
+                    || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                submitRootTerminalLine();
+                return true;
+            }
+            return false;
+        });
+        b.rootTerminalLog.setOnClickListener(v -> focusRootTerminalInput());
+        b.rootTerminalLog.setTextIsSelectable(false);
+        b.rootTerminalLog.setOnLongClickListener(v -> {
+            copyRootTerminalLog();
+            return true;
+        });
+        b.rootTerminalScroll.setOnClickListener(v -> focusRootTerminalInput());
+        // The keyboard resizes the window; follow the prompt back to the bottom.
+        b.rootTerminalScroll.addOnLayoutChangeListener(
+                (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                    if ((bottom - top) != (oldBottom - oldTop)) scrollRootTerminalToBottom();
+                });
+        b.btnCmdId.setOnClickListener(v -> runRootCommand("id"));
+        b.btnCmdGetprop.setOnClickListener(v -> runRootCommand(
+                "getprop ro.product.model; getprop ro.build.fingerprint"));
+        b.btnCmdGetenforce.setOnClickListener(v -> runRootCommand("getenforce"));
+        b.btnCmdUname.setOnClickListener(v -> runRootCommand("uname -a"));
+        b.btnCmdBootState.setOnClickListener(v -> runRootCommand(
+                "getprop ro.boot.verifiedbootstate; getprop ro.boot.flash.locked"));
+        b.btnCmdClear.setOnClickListener(v -> clearRootTerminal());
     }
 
     private void openUrl(String url) {
@@ -263,6 +381,11 @@ public class MainActivity extends AppCompatActivity {
             showTerminal();
             return;
         }
+        if (!readyToExploit) {
+            renderExploitReadiness();
+            Toast.makeText(this, readinessMessage, Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (!engine.hasService()) {
             Toast.makeText(this, "Allow Shizuku access first", Toast.LENGTH_SHORT).show();
             return;
@@ -274,12 +397,11 @@ public class MainActivity extends AppCompatActivity {
         runActive = true;
         runDone = false;
         runSuccess = false;
-        managerStepStarted = false;
-        managerStepRunning = false;
         lastEngineLog = "";
         terminalBuffer.setLength(0);
         resolvedManagerPackage = SuManagerSupport.resolvePackage(this, suManagerId, suCustomPackage);
 
+        terminalBuffer.append(buildDeviceLogHeader());
         terminalBuffer.append(EXPLOIT_SCRIPT);
         terminalBuffer.append("# SU manager: ")
                 .append(resolvedManagerPackage == null ? "none detected" : resolvedManagerPackage)
@@ -293,6 +415,30 @@ public class MainActivity extends AppCompatActivity {
         showTerminal();
         engine.startExploit(PASSES);
         renderAll();
+    }
+
+    private String buildDeviceLogHeader() {
+        String manufacturer = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.trim();
+        String model = Build.MODEL == null ? "" : Build.MODEL.trim();
+        String device = model;
+        if (!manufacturer.isEmpty()
+                && !model.toLowerCase(Locale.ROOT).startsWith(manufacturer.toLowerCase(Locale.ROOT))) {
+            device = manufacturer + " " + model;
+        }
+        String abi = Build.SUPPORTED_ABIS.length == 0 ? "—" : Build.SUPPORTED_ABIS[0];
+        String manager = resolvedManagerPackage == null ? "none selected"
+                : SuManagerSupport.packageLabel(resolvedManagerPackage)
+                + " (" + resolvedManagerPackage + ")";
+        return "# RebirthRoot device info\n" +
+                "# Model: " + device + "\n" +
+                "# Android: " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + ")\n" +
+                "# Kernel: " + System.getProperty("os.version") + "\n" +
+                "# ABI: " + abi + "\n" +
+                "# SELinux: " + selinuxState + "\n" +
+                "# SU manager: " + manager + "\n" +
+                "# App version: " + BuildConfig.VERSION_NAME
+                + " (" + BuildConfig.VERSION_CODE + ")\n\n";
     }
 
     private void onEngineUpdate() {
@@ -324,15 +470,17 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        if (runActive && !managerStepStarted && !runDone) {
+        if (runActive && !runDone) {
             if (engine.isRootAchieved()) {
+                // The SU-manager handoff is manual: the user taps "Assign root" on Home.
                 if (resolvedManagerPackage == null) {
                     appendTerminal("\n# No SU manager selected — root only.\n");
-                    completeRun(true);
                 } else {
-                    managerStepStarted = true;
-                    startManagerStep(resolvedManagerPackage);
+                    appendTerminal("\n# Root session is live. Handoff is manual —"
+                            + " tap \"Assign root\" on Home to hand it to "
+                            + resolvedManagerPackage + ".\n");
                 }
+                completeRun(true);
             } else if (engine.isFailed()
                     || (engine.getExitCode() != Integer.MIN_VALUE
                     && !engine.isStarting() && !engine.isRunning())) {
@@ -346,79 +494,6 @@ public class MainActivity extends AppCompatActivity {
         }
 
         renderAll();
-    }
-
-    private void startManagerStep(String pkg) {
-        final String script = SuManagerSupport.buildLoadScript(pkg);
-        appendTerminal("\n# SU manager handoff — " + pkg + "\n");
-        appendTerminal(prefixScript(script));
-        appendTerminal("\n# script output\n");
-        updateTerminalText(true);
-        managerStepRunning = true;
-        renderTerminalStatus();
-
-        new Thread(() -> {
-            String result = "";
-            String suResult = "";
-            try {
-                if (!engine.installSuHelperBlocking()) {
-                    result = "REBIRTH_SU_HELPER_FAILED\n";
-                } else {
-                    for (int attempt = 0; attempt < 3; attempt++) {
-                        result = SuManagerSupport.runRootScript(script, 30_000);
-                        if (result.contains("REBIRTH_SU_LOADED")
-                                || result.contains("REBIRTH_SU_NO_LIB")
-                                || result.contains("REBIRTH_SU_HELPER_FAILED")
-                                || result.contains("__REBIRTH_SU_END__")) {
-                            break;
-                        }
-                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
-                    }
-                }
-
-                boolean allowShell = result.contains("REBIRTH_SU_ALLOW_SHELL=--allow-shell");
-                boolean loaded = result.contains("REBIRTH_SU_LOADED");
-                if (loaded && allowShell) {
-                    for (int attempt = 0; attempt < 20; attempt++) {
-                        suResult = engine.runSuCommandBlocking("setenforce 0; getenforce; id");
-                        if (suResult.contains("uid=0")) break;
-                        try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
-                    }
-                }
-                if (suResult.contains("uid=0")) {
-                    engine.runSuCommandBlocking(
-                            "am start -n com.rebirthroot/.MainActivity >/dev/null 2>&1");
-                }
-            } catch (Throwable t) {
-                result = result + "\nREBIRTH_SU_ERROR: " + t;
-            }
-
-            final String out = result;
-            final String su = suResult;
-            main.post(() -> {
-                appendTerminal(out.endsWith("\n") ? out : out + "\n");
-                if (su != null && !su.isEmpty()) {
-                    appendTerminal("\n# /system/bin/su -c \"setenforce 0; getenforce; id\"\n");
-                    appendTerminal(su.endsWith("\n") ? su : su + "\n");
-                    if (su.contains("Permissive")) selinuxState = "Permissive";
-                    else if (su.contains("Enforcing")) selinuxState = "Enforcing";
-                }
-                if (out.contains("REBIRTH_SU_LOADED")) {
-                    appendTerminal("\n# SU manager loaded.\n");
-                } else if (out.contains("REBIRTH_SU_NO_LIB")) {
-                    appendTerminal("\n# No libksud.so found for this manager package.\n");
-                } else if (out.contains("REBIRTH_SU_HELPER_FAILED")) {
-                    appendTerminal("\n# Could not install the SU helper.\n");
-                } else if (out.contains("REBIRTH_SU_LATE_RC=")) {
-                    appendTerminal("\n# SU manager did not finish loading.\n");
-                } else {
-                    appendTerminal("\n# SU manager was not loaded.\n");
-                }
-                managerStepRunning = false;
-                updateTerminalText(true);
-                completeRun(engine.isRootAchieved());
-            });
-        }, "rebirth-su-load").start();
     }
 
     private static String prefixScript(String script) {
@@ -437,10 +512,16 @@ public class MainActivity extends AppCompatActivity {
         runSuccess = success;
         if (success) {
             appendTerminal("\n# Root successful.\n");
+            failedThisBoot = false;
+            prefs.edit().remove("failed_boot_wall").apply();
             rootProbeStarted = true;
             rootDetected = true;
             rootStatusDetail = engine.isKernelSuLoaded()
                     ? "KernelSU active" : "Root shell available";
+        } else {
+            failedThisBoot = true;
+            prefs.edit().putLong("failed_boot_wall",
+                    System.currentTimeMillis() - SystemClock.elapsedRealtime()).apply();
         }
         b.terminalResult.setText(success ? "Success" : "Failed");
         b.terminalResult.setTextColor(ContextCompat.getColor(this,
@@ -455,13 +536,37 @@ public class MainActivity extends AppCompatActivity {
 
     private void renderAll() {
         if (b == null) return;
+        renderTabs();
         renderRootStatusCard();
         renderShizukuState();
         renderSuStatus();
         renderCustomManagerRow();
-        renderExploitButton();
+        if (b.homeContainer.getVisibility() == View.VISIBLE) {
+            renderExploitReadiness();
+            renderExploitButton();
+            renderHandoffCard();
+            renderSteps();
+        }
         renderTerminalStatus();
         b.deviceSelinux.setText(selinuxState);
+    }
+
+    private void confirmUnrootAndReboot() {
+        new AlertDialog.Builder(this)
+                .setTitle("Unroot & reboot?")
+                .setMessage("Reboot the phone and clear the in-memory root, loaded KernelSU module and permissive SELinux state.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Unroot & Reboot", (dialog, which) -> performUnrootAndReboot())
+                .show();
+    }
+
+    private void performUnrootAndReboot() {
+        if (rebootRequested) return;
+        rebootRequested = true;
+        b.btnUnrootReboot.setEnabled(false);
+        b.btnUnrootReboot.setText("Rebooting…");
+        Toast.makeText(this, "Rebooting to clear root…", Toast.LENGTH_SHORT).show();
+        engine.rebootDevice();
     }
 
     private void renderRootStatusCard() {
@@ -477,6 +582,15 @@ public class MainActivity extends AppCompatActivity {
             b.rootStatusTitle.setText("Not rooted");
             b.rootStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_primary));
             b.rootStatusDetail.setText("No active root session");
+        }
+        int dotColor = !rootProbeStarted ? R.color.text_muted
+                : rootDetected ? R.color.success_green : R.color.text_muted;
+        b.statusDot.setBackgroundTintList(
+                ColorStateList.valueOf(ContextCompat.getColor(this, dotColor)));
+        b.btnUnrootReboot.setVisibility(rootDetected ? View.VISIBLE : View.GONE);
+        if (rootDetected && !rebootRequested) {
+            b.btnUnrootReboot.setEnabled(true);
+            b.btnUnrootReboot.setText("Unroot & Reboot");
         }
     }
 
@@ -498,7 +612,7 @@ public class MainActivity extends AppCompatActivity {
                 rootProbeStarted = true;
                 rootDetected = rooted;
                 rootStatusDetail = detail;
-                if (changed && b != null) renderRootStatusCard();
+                if (changed && b != null) renderAll();
             });
         });
     }
@@ -657,11 +771,345 @@ public class MainActivity extends AppCompatActivity {
         renderAll();
     }
 
+    private void requestReadinessCheck() {
+        if (readinessInFlight) return;
+        readinessInFlight = true;
+        final boolean haveService = engine.hasService();
+        final boolean checkPwn = engine.hasService() && !rootDetected;
+        readinessExecutor.execute(() -> {
+            float load = haveService ? engine.getLoad1() : -1f;
+            boolean pwnAlive = checkPwn && engine.isPwnStageAlive();
+            main.post(() -> {
+                readinessInFlight = false;
+                load1 = load;
+                pwnStageAlive = pwnAlive;
+                readinessChecked = true;
+                if (b != null && readinessActive) {
+                    renderExploitReadiness();
+                    renderExploitButton();
+                }
+            });
+        });
+    }
+
+    private void renderExploitReadiness() {
+        int green = ContextCompat.getColor(this, R.color.success_green);
+        int neutral = ContextCompat.getColor(this, R.color.text_secondary);
+        int red = ContextCompat.getColor(this, R.color.nothing_red_bright);
+        int primary = ContextCompat.getColor(this, R.color.text_primary);
+        b.readinessCard.setVisibility(rootDetected ? View.GONE : View.VISIBLE);
+        boolean ready = false;
+        int color = neutral;
+        String message = "Checking phone readiness…";
+        String detail = "Reading boot time and CPU load…";
+        float limit = cpuLoadLimit();
+        long bootSeconds = Math.min(SystemClock.elapsedRealtime() / 1000L,
+                MIN_BOOT_AGE_MS / 1000L);
+        String loadText = load1 < 0f ? "—" : String.format(Locale.US, "%.1f", load1);
+        b.readinessBootValue.setText(bootSeconds + "s");
+        b.readinessBootValue.setTextColor(bootSeconds >= 120 ? green : primary);
+        b.readinessBootSub.setText("120s required");
+        b.readinessCpuValue.setText(loadText);
+        b.readinessCpuValue.setTextColor(load1 < 0f ? primary : (load1 > limit ? red : green));
+        b.readinessCpuSub.setText(String.format(Locale.US, "limit %.1f", limit));
+        if (rootDetected) {
+            message = "Already rooted";
+            detail = "A root session is active. Use Unroot & Reboot to start over.";
+            color = green;
+        } else if (runActive) {
+            message = "Exploit running";
+            detail = "Keep the phone idle until the attempt completes.";
+        } else if (runDone && !runSuccess) {
+            message = "Reboot required";
+            detail = "The last attempt failed. Reboot before trying again.";
+            color = red;
+        } else if (failedThisBoot) {
+            message = "Reboot required";
+            detail = "A previous attempt failed on this boot. Reboot before trying again.";
+            color = red;
+        } else if (!readinessChecked) {
+            message = "Checking phone readiness…";
+            detail = "Reading boot time and CPU load…";
+        } else if (pwnStageAlive) {
+            message = "Reboot required";
+            detail = "A previous exploit process is still running. Reboot before trying again.";
+            color = red;
+        } else if (!engine.hasService()) {
+            message = "Shizuku not connected";
+            detail = "Start Shizuku with ADB and allow RebirthRoot access.";
+        } else if (!rootProbeStarted) {
+            message = "Checking phone readiness…";
+            detail = "Detecting the current root state.";
+        } else if (SystemClock.elapsedRealtime() < MIN_BOOT_AGE_MS) {
+            message = "Waiting for boot to settle";
+            detail = "Android is completing post-boot work. Exploit will enable when the settle period ends.";
+        } else if (load1 < 0f) {
+            message = "CPU load unavailable";
+            detail = "Could not read CPU load through Shizuku. Check the connection.";
+        } else if (load1 > limit) {
+            message = "Waiting for CPU load to settle";
+            detail = "CPU load is above the recommended limit.";
+        } else {
+            message = "Ready to exploit";
+            detail = "Device is idle. Tap Exploit and leave the phone untouched.";
+            color = green;
+            ready = true;
+        }
+        readyToExploit = ready;
+        readinessMessage = message;
+        b.exploitReadiness.setText(message);
+        b.exploitReadiness.setTextColor(color);
+        b.exploitReadinessDetail.setText(detail);
+    }
+
+    private void confirmExploitAnyway() {
+        float limit = cpuLoadLimit();
+        long bootSeconds = Math.min(SystemClock.elapsedRealtime() / 1000L,
+                MIN_BOOT_AGE_MS / 1000L);
+        String loadText = load1 < 0f
+                ? "unavailable"
+                : String.format(Locale.US, "%.1f (limit %.1f)", load1, limit);
+        String message = "The recommended readiness checks have not passed yet.\n\n" +
+                "Recommended before starting:\n" +
+                "• Wait 120 s after boot.\n" +
+                "• CPU load at or below " + String.format(Locale.US, "%.1f", limit) + ".\n" +
+                "• Keep Shizuku connected and the phone idle during the run.\n\n" +
+                "Current:\n" +
+                "• Boot settle: " + bootSeconds + " / 120 s\n" +
+                "• CPU load: " + loadText + "\n\n" +
+                "The Use-After-Rebirth trigger is timing-sensitive. Higher CPU load and a busy boot reduce the chance of success. Starting now may fail and require a reboot.";
+        new AlertDialog.Builder(this)
+                .setTitle("Exploit anyway?")
+                .setMessage(message)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Exploit anyway", (dialog, which) -> beginRun())
+                .show();
+    }
+
+    private void reduceCpuLoad() {
+        if (reducingLoad) return;
+        reducingLoad = true;
+        b.btnReduceLoad.setEnabled(false);
+        b.btnReduceLoad.setText("Reducing…");
+        readinessExecutor.execute(() -> {
+            String result;
+            try {
+                result = engine.runShellCommandBlocking(
+                        "n=0; for p in $(pm list packages -3 | cut -d: -f2); do " +
+                        "case \"$p\" in moe.shizuku.privileged.api|com.rebirthroot) continue;; esac; " +
+                        "am kill \"$p\" >/dev/null 2>&1 && n=$((n+1)); done; " +
+                        "echo background_requests=$n");
+            } catch (Throwable t) {
+                result = "SHELL_ERROR: " + t;
+            }
+            final String out = result;
+            main.post(() -> {
+                reducingLoad = false;
+                b.btnReduceLoad.setText("Reduce CPU load");
+                String toast = out != null && out.contains("background_requests=")
+                        ? "Background apps stopped. CPU load is rechecked automatically."
+                        : "Could not reduce CPU load: " + (out == null ? "unknown" : out.trim());
+                Toast.makeText(this, toast, Toast.LENGTH_LONG).show();
+                requestReadinessCheck();
+                renderExploitButton();
+            });
+        });
+    }
+
     private void renderExploitButton() {
         boolean viewing = runActive || runDone;
-        boolean canStart = engine.hasService() && !viewing;
-        b.btnExploit.setEnabled(viewing || canStart);
+        boolean active = viewing || readyToExploit;
+        // Once root is live there is nothing left to exploit, so the whole step goes away.
+        // While a run is open the button stays as the way back into its log.
+        b.stepExploitCard.setVisibility(!rootDetected || viewing ? View.VISIBLE : View.GONE);
+        b.btnExploit.setEnabled(active);
         b.btnExploit.setText(viewing ? "View Terminal" : "Exploit");
+        b.btnExploit.setBackgroundTintList(ColorStateList.valueOf(ContextCompat.getColor(this,
+                active ? R.color.nothing_red : R.color.surface_high)));
+        b.btnExploit.setTextColor(ContextCompat.getColor(this,
+                active ? R.color.white : R.color.text_secondary));
+        b.btnExploit.setStrokeWidth(active ? 0 : dp(1.5f));
+        b.btnExploit.setStrokeColor(ColorStateList.valueOf(ContextCompat.getColor(this,
+                active ? R.color.nothing_red : R.color.stroke)));
+        boolean canExploitAnyway = readinessChecked && !readyToExploit
+                && !rootDetected && !runActive && !runDone && !failedThisBoot
+                && !pwnStageAlive && engine.hasService() && rootProbeStarted;
+        b.btnExploitAnyway.setVisibility(canExploitAnyway ? View.VISIBLE : View.GONE);
+        b.btnExploitAnyway.setEnabled(canExploitAnyway);
+        // Killing background apps only helps once the boot settle wait is over and CPU
+        // load is the thing holding the run back.
+        boolean loadIsBlocking = SystemClock.elapsedRealtime() >= MIN_BOOT_AGE_MS
+                && load1 > cpuLoadLimit();
+        boolean canReduceLoad = canExploitAnyway && loadIsBlocking;
+        b.btnReduceLoad.setVisibility(canReduceLoad ? View.VISIBLE : View.GONE);
+        b.btnReduceLoad.setEnabled(canReduceLoad && !reducingLoad);
+        if (!reducingLoad) b.btnReduceLoad.setText("Reduce CPU load");
+    }
+
+    private static float cpuLoadLimitFor(int cores) {
+        return Math.max(2f, cores * 0.5f);
+    }
+
+    private float cpuLoadLimit() {
+        return cpuLoadLimitFor(Runtime.getRuntime().availableProcessors());
+    }
+
+    private int dp(float value) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
+                getResources().getDisplayMetrics()));
+    }
+
+    /**
+     * Paints the guided-flow badges. Steps that are finished show a green check, the first
+     * unfinished step is highlighted in red, and later steps stay dim. Numbers are assigned
+     * over the visible steps only, so hiding a step never leaves a gap in the sequence.
+     */
+    private void renderSteps() {
+        boolean shizukuDone = engine.hasService();
+        boolean readyDone = rootDetected || readyToExploit;
+        boolean exploitDone = rootDetected;
+        boolean handoffDone = rootDetected && engine.isKernelSuLoaded();
+
+        boolean readyVisible = b.readinessCard.getVisibility() == View.VISIBLE;
+        boolean exploitVisible = b.stepExploitCard.getVisibility() == View.VISIBLE;
+
+        int[] number = new int[1];
+        applyStep(b.step1Badge, b.step1State, number, true, shizukuDone, !shizukuDone,
+                shizukuDone ? "Connected" : "Needed");
+        applyStep(b.step2Badge, b.step2State, number, readyVisible, readyDone,
+                shizukuDone && !readyDone,
+                readyDone ? "Ready" : (readinessChecked ? "Waiting" : "Checking…"));
+        applyStep(b.step3Badge, b.step3State, number, exploitVisible, exploitDone,
+                readyDone && !exploitDone,
+                runActive ? "Running" : (exploitDone ? "Rooted" : "Waiting"));
+        applyStep(b.step4Badge, b.step4State, number, true, handoffDone,
+                exploitDone && !handoffDone,
+                handoffDone ? "Assigned" : (rootDetected ? "Ready" : "Waiting"));
+    }
+
+    private void applyStep(TextView badge, TextView state, int[] number,
+                           boolean visible, boolean done, boolean active, String stateText) {
+        if (visible) number[0]++;
+        badge.setText(done ? "✓" : String.valueOf(number[0]));
+        int badgeBg;
+        int badgeText;
+        int stateColor;
+        if (done) {
+            badgeBg = R.drawable.bg_step_done;
+            badgeText = R.color.success_green;
+            stateColor = R.color.success_green;
+        } else if (active) {
+            badgeBg = R.drawable.bg_step_active;
+            badgeText = R.color.white;
+            stateColor = R.color.text_secondary;
+        } else {
+            badgeBg = R.drawable.bg_step_idle;
+            badgeText = R.color.text_muted;
+            stateColor = R.color.text_muted;
+        }
+        badge.setBackgroundResource(badgeBg);
+        badge.setTextColor(ContextCompat.getColor(this, badgeText));
+        state.setText(stateText);
+        state.setTextColor(ContextCompat.getColor(this, stateColor));
+    }
+
+    private void renderHandoffCard() {
+        String pkg = SuManagerSupport.resolvePackage(this, suManagerId, suCustomPackage);
+        String label = pkg == null ? "No SU manager selected"
+                : SuManagerSupport.packageLabel(pkg);
+        boolean loaded = engine.isKernelSuLoaded();
+        String status;
+        String detail;
+        boolean canAssign = false;
+        if (handoffInProgress) {
+            status = "Assigning root…";
+            detail = "Running the SU-manager handoff for " + label + ".";
+        } else if (pkg == null) {
+            status = "No SU manager installed";
+            detail = "Select an installed manager in the SU manager card.";
+        } else if (!rootDetected) {
+            status = "Root required";
+            detail = "Run Exploit first, then assign the root session to " + label + ".";
+        } else if (loaded) {
+            status = "Root assigned";
+            detail = label + " is managing the active root session.";
+        } else {
+            status = "Root ready to assign";
+            detail = "Assign the active root session to " + label + ".";
+            canAssign = true;
+        }
+        b.handoffStatus.setText(status);
+        b.handoffDetail.setText(detail);
+        b.btnHandoffRoot.setText(handoffInProgress ? "Assigning…" : "Assign root");
+        b.btnHandoffRoot.setEnabled(canAssign && !handoffInProgress);
+    }
+
+    private void assignRootToManager() {
+        if (handoffInProgress) return;
+        if (!rootDetected) {
+            Toast.makeText(this, "Run Exploit first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String pkg = SuManagerSupport.resolvePackage(this, suManagerId, suCustomPackage);
+        if (pkg == null) {
+            Toast.makeText(this, "Select an installed SU manager first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (engine.isKernelSuLoaded()) return;
+        final String label = SuManagerSupport.packageLabel(pkg);
+        handoffInProgress = true;
+        renderHandoffCard();
+
+        new Thread(() -> {
+            String result = "";
+            String suResult = "";
+            try {
+                if (!engine.installSuHelperBlocking()) {
+                    result = "REBIRTH_SU_HELPER_FAILED\n";
+                } else {
+                    String script = SuManagerSupport.buildLoadScript(pkg);
+                    for (int attempt = 0; attempt < 3; attempt++) {
+                        result = SuManagerSupport.runRootScript(script, 30_000);
+                        if (result.contains("REBIRTH_SU_LOADED")
+                                || result.contains("REBIRTH_SU_NO_LIB")
+                                || result.contains("REBIRTH_SU_HELPER_FAILED")
+                                || result.contains("__REBIRTH_SU_END__")) break;
+                        try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+                    }
+                }
+                boolean allowShell = result.contains("REBIRTH_SU_ALLOW_SHELL=--allow-shell");
+                boolean loaded = result.contains("REBIRTH_SU_LOADED");
+                if (loaded && allowShell) {
+                    for (int attempt = 0; attempt < 20; attempt++) {
+                        suResult = engine.runSuCommandBlocking("setenforce 0; getenforce; id");
+                        if (suResult.contains("uid=0")) break;
+                        try { Thread.sleep(1000); } catch (InterruptedException ignored) {}
+                    }
+                }
+            } catch (Throwable t) {
+                result = result + "\nREBIRTH_SU_ERROR: " + t;
+            }
+            final String out = result;
+            final String su = suResult;
+            main.post(() -> {
+                handoffInProgress = false;
+                if (su.contains("Permissive")) selinuxState = "Permissive";
+                else if (su.contains("Enforcing")) selinuxState = "Enforcing";
+                String toast;
+                if (out.contains("REBIRTH_SU_LOADED")) {
+                    toast = "Root assigned to " + label;
+                } else if (out.contains("REBIRTH_SU_NO_LIB")) {
+                    toast = "Handoff failed: libksud.so not found";
+                } else if (out.contains("REBIRTH_SU_HELPER_FAILED")) {
+                    toast = "Handoff failed: SU helper install failed";
+                } else {
+                    toast = "Handoff failed: manager did not load";
+                }
+                Toast.makeText(this, toast, Toast.LENGTH_LONG).show();
+                requestRootStatusProbe();
+                renderAll();
+            });
+        }, "rebirth-manual-handoff").start();
     }
 
     private void renderTerminalStatus() {
@@ -669,10 +1117,7 @@ public class MainActivity extends AppCompatActivity {
         int green = ContextCompat.getColor(this, R.color.success_green);
         int red = ContextCompat.getColor(this, R.color.nothing_red_bright);
         int neutral = ContextCompat.getColor(this, R.color.text_secondary);
-        if (managerStepRunning) {
-            b.terminalStatus.setText("SU manager");
-            b.terminalStatus.setTextColor(neutral);
-        } else if (runDone) {
+        if (runDone) {
             b.terminalStatus.setText(runSuccess ? "Success" : "Failed");
             b.terminalStatus.setTextColor(runSuccess ? green : red);
         } else if (engine.isRootAchieved()) {
@@ -696,14 +1141,281 @@ public class MainActivity extends AppCompatActivity {
 
     private void showTerminal() {
         b.homeContainer.setVisibility(View.GONE);
+        b.rootTerminalContainer.setVisibility(View.GONE);
         b.terminalContainer.setVisibility(View.VISIBLE);
+        b.bottomTabs.setVisibility(View.GONE);
         renderTerminalStatus();
     }
 
     private void showHome() {
+        hideKeyboard();
         b.terminalContainer.setVisibility(View.GONE);
+        b.rootTerminalContainer.setVisibility(View.GONE);
         b.homeContainer.setVisibility(View.VISIBLE);
         renderAll();
+    }
+
+    private void showRootTerminal() {
+        if (!rootDetected) return;
+        hideKeyboard();
+        b.homeContainer.setVisibility(View.GONE);
+        b.terminalContainer.setVisibility(View.GONE);
+        b.rootTerminalContainer.setVisibility(View.VISIBLE);
+        if (rootTerminalBuffer.length() == 0) {
+            rootTerminalBuffer.append("RebirthRoot root terminal\n");
+            rootTerminalBuffer.append(engine.isKernelSuLoaded()
+                    ? "# uid 0 via /system/bin/su — managed root session.\n"
+                    : "# uid 0 via 127.0.0.1:14444 — in-memory root shell.\n");
+            rootTerminalBuffer.append("# Tap the terminal and type. Quick commands are above.\n\n$ ");
+        }
+        renderRootTerminal();
+        renderTabs();
+    }
+
+    private void renderTabs() {
+        if (b.rootTerminalContainer.getVisibility() == View.VISIBLE && !rootDetected) {
+            hideKeyboard();
+            b.rootTerminalContainer.setVisibility(View.GONE);
+            b.homeContainer.setVisibility(View.VISIBLE);
+        }
+        // Until root is active, Home is the only tab, so the whole bar is hidden.
+        boolean exploitLogOpen = b.terminalContainer.getVisibility() == View.VISIBLE;
+        b.bottomTabs.setVisibility(rootDetected && !exploitLogOpen ? View.VISIBLE : View.GONE);
+        b.tabRootTerminal.setVisibility(rootDetected ? View.VISIBLE : View.GONE);
+        boolean rootOpen = b.rootTerminalContainer.getVisibility() == View.VISIBLE;
+        b.tabHome.setTextColor(ContextCompat.getColor(this,
+                rootOpen ? R.color.text_secondary : R.color.nothing_red_bright));
+        b.tabRootTerminal.setTextColor(ContextCompat.getColor(this,
+                rootOpen ? R.color.nothing_red_bright : R.color.text_secondary));
+        b.tabHome.setTypeface(null, rootOpen ? Typeface.NORMAL : Typeface.BOLD);
+        b.tabRootTerminal.setTypeface(null, rootOpen ? Typeface.BOLD : Typeface.NORMAL);
+    }
+
+    private void hideKeyboard() {
+        rootTerminalKeyboardWanted = false;
+        View focus = getCurrentFocus();
+        if (focus == null) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+    }
+
+    private void focusRootTerminalInput() {
+        rootTerminalKeyboardWanted = true;
+        b.rootTerminalTyping.requestFocus();
+        InputMethodManager imm = (InputMethodManager)
+                getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(b.rootTerminalTyping, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    /** Keeps the caret in the hidden input after a command, so typing continues immediately. */
+    private void restoreRootTerminalInput() {
+        if (!rootTerminalKeyboardWanted) return;
+        if (b.rootTerminalContainer.getVisibility() != View.VISIBLE) return;
+        focusRootTerminalInput();
+    }
+
+    private void renderRootTerminal() {
+        String display = rootTerminalBuffer.toString();
+        if (!rootTerminalBusy || !rootTerminalDraft.isEmpty()) {
+            display = display + rootTerminalDraft + "▌";
+        }
+        boolean hadFocus = b.rootTerminalTyping.hasFocus();
+        b.rootTerminalLog.setText(display);
+        // The log TextView is selectable (focusable), so a re-render can pull focus
+        // away from the hidden input and drop the keyboard. Put it back.
+        if (hadFocus && !b.rootTerminalTyping.hasFocus()) {
+            b.rootTerminalTyping.requestFocus();
+        }
+        scrollRootTerminalToBottom();
+    }
+
+    /**
+     * Scrolls the root terminal to the newest prompt. Runs on the next pre-draw so the
+     * log has been measured with the new text; ScrollView.fullScroll() is avoided on
+     * purpose because it moves focus to the selectable log view.
+     */
+    private void scrollRootTerminalToBottom() {
+        final ScrollView scroll = b.rootTerminalScroll;
+        if (rootTerminalScrollPending) return;
+        rootTerminalScrollPending = true;
+        scroll.getViewTreeObserver().addOnPreDrawListener(
+                new ViewTreeObserver.OnPreDrawListener() {
+                    @Override
+                    public boolean onPreDraw() {
+                        scroll.getViewTreeObserver().removeOnPreDrawListener(this);
+                        rootTerminalScrollPending = false;
+                        View child = scroll.getChildCount() > 0 ? scroll.getChildAt(0) : null;
+                        if (child == null) return true;
+                        int visible = scroll.getHeight()
+                                - scroll.getPaddingTop() - scroll.getPaddingBottom();
+                        int target = child.getBottom() - visible;
+                        scroll.scrollTo(0, Math.max(0, target));
+                        return true;
+                    }
+                });
+        scroll.invalidate();
+    }
+
+    private void clearRootTerminalDraft() {
+        main.removeCallbacks(rootTerminalDraftRender);
+        rootTerminalWatcherGuard = true;
+        b.rootTerminalTyping.setText("");
+        rootTerminalWatcherGuard = false;
+        rootTerminalDraft = "";
+    }
+
+    private void submitRootTerminalLine() {
+        if (rootTerminalBusy) return;
+        final String cmd = rootTerminalDraft.trim();
+        if (cmd.isEmpty()) return;
+        if (!rootDetected) {
+            Toast.makeText(this, "Root is not active", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (cmd.length() > 4096) {
+            Toast.makeText(this, "Command is too long", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        clearRootTerminalDraft();
+        rootTerminalKeyboardWanted = true;
+        executeRootCommand(cmd);
+    }
+
+    private void runRootCommand(String command) {
+        if (!rootDetected) {
+            Toast.makeText(this, "Root is not active", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (rootTerminalBusy) {
+            Toast.makeText(this, "A command is still running", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String cmd = command == null ? "" : command.trim();
+        if (cmd.isEmpty()) return;
+        if (cmd.length() > 4096) {
+            Toast.makeText(this, "Command is too long", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        clearRootTerminalDraft();
+        executeRootCommand(cmd);
+    }
+
+    private void setRootTerminalControlsEnabled(boolean enabled) {
+        b.btnCmdId.setEnabled(enabled);
+        b.btnCmdGetprop.setEnabled(enabled);
+        b.btnCmdGetenforce.setEnabled(enabled);
+        b.btnCmdUname.setEnabled(enabled);
+        b.btnCmdBootState.setEnabled(enabled);
+        b.btnCmdClear.setEnabled(enabled);
+    }
+
+    private void executeRootCommand(final String cmd) {
+        if (isClearCommand(cmd)) {
+            clearRootTerminal();
+            restoreRootTerminalInput();
+            return;
+        }
+        rootTerminalBusy = true;
+        setRootTerminalControlsEnabled(false);
+        rootTerminalBuffer.append(cmd).append('\n');
+        if (rootTerminalBuffer.length() > 200_000) {
+            rootTerminalBuffer.delete(0, rootTerminalBuffer.length() - 200_000);
+        }
+        renderRootTerminal();
+        rootTerminalExecutor.execute(() -> {
+            String out;
+            try {
+                out = runTerminalCommand(cmd);
+            } catch (Throwable t) {
+                out = "Error: " + t + "\n";
+            }
+            final String output = out.replace("__REBIRTH_SU_END__", "");
+            main.post(() -> {
+                if (!output.isEmpty()) {
+                    rootTerminalBuffer.append(output);
+                    if (!output.endsWith("\n")) rootTerminalBuffer.append('\n');
+                }
+                rootTerminalBuffer.append("$ ");
+                if (rootTerminalBuffer.length() > 200_000) {
+                    rootTerminalBuffer.delete(0, rootTerminalBuffer.length() - 200_000);
+                }
+                rootTerminalBusy = false;
+                setRootTerminalControlsEnabled(true);
+                renderRootTerminal();
+                restoreRootTerminalInput();
+            });
+        });
+    }
+
+    /**
+     * Runs one terminal command as root over whichever transport is alive.
+     *
+     * <p>The exploit's in-memory listener on 127.0.0.1:14444 does not outlive the SU-manager
+     * handoff (and dies with the payload process), but once a manager owns the session
+     * /system/bin/su works through the Shizuku service. Prefer whichever matches the current
+     * state and fall back to the other, so the terminal keeps working either way.
+     */
+    private String runTerminalCommand(String cmd) {
+        boolean suFirst = engine.isKernelSuLoaded();
+        String out = suFirst ? runViaSu(cmd) : runViaSocket(cmd);
+        if (isTerminalTransportDead(out)) {
+            String fallback = suFirst ? runViaSocket(cmd) : runViaSu(cmd);
+            if (!isTerminalTransportDead(fallback)) {
+                return fallback;
+            }
+            return "No root transport available.\n"
+                    + "# The in-memory root shell is gone and /system/bin/su did not answer.\n"
+                    + "# Run Exploit again to start a new root session.\n";
+        }
+        return out;
+    }
+
+    private String runViaSocket(String cmd) {
+        setRootTerminalTransport("local shell");
+        return SuManagerSupport.runRootScript(cmd, 8000);
+    }
+
+    private String runViaSu(String cmd) {
+        setRootTerminalTransport("su");
+        String raw = engine.runSuCommandBlocking(cmd);
+        if (raw == null) return "SU_ERROR: no response";
+        if (!raw.startsWith("SU_RC=")) return raw;
+        int newline = raw.indexOf('\n');
+        String rc = newline < 0 ? raw.substring(6) : raw.substring(6, newline);
+        String body = newline < 0 ? "" : raw.substring(newline + 1);
+        if (!"0".equals(rc.trim())) {
+            if (!body.isEmpty() && !body.endsWith("\n")) body += "\n";
+            body += "# exit " + rc.trim() + "\n";
+        }
+        return body;
+    }
+
+    private static boolean isTerminalTransportDead(String out) {
+        if (out == null) return true;
+        return out.contains("REBIRTH_SU_CLIENT_ERROR")
+                || out.contains("SU_ERROR:")
+                || out.contains("SU_TIMEOUT")
+                || out.contains("engine service not connected");
+    }
+
+    private void setRootTerminalTransport(String transport) {
+        main.post(() -> {
+            if (b != null) b.rootTerminalStatus.setText("uid 0 · " + transport);
+        });
+    }
+
+    /** "clear" (and "cls") wipe the log instead of being handed to the shell. */
+    private boolean isClearCommand(String cmd) {
+        String c = cmd.trim().toLowerCase(Locale.US);
+        return c.equals("clear") || c.equals("cls");
+    }
+
+    private void clearRootTerminal() {
+        if (rootTerminalBusy) return;
+        rootTerminalBuffer.setLength(0);
+        rootTerminalBuffer.append("RebirthRoot root terminal\n# cleared\n\n$ ");
+        clearRootTerminalDraft();
+        renderRootTerminal();
     }
 
     private void appendTerminal(String text) {
@@ -751,8 +1463,20 @@ public class MainActivity extends AppCompatActivity {
         return ssb;
     }
 
+    private void copyRootTerminalLog() {
+        String text = rootTerminalBuffer.toString();
+        if (text.isEmpty()) return;
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) return;
+        clipboard.setPrimaryClip(ClipData.newPlainText("RebirthRoot terminal", text));
+        Toast.makeText(this, "Terminal output copied", Toast.LENGTH_SHORT).show();
+    }
+
     private void copyTerminalLog() {
         String text = terminalBuffer.toString();
+        if (!text.startsWith("# RebirthRoot device info")) {
+            text = buildDeviceLogHeader() + text;
+        }
         ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboard != null) {
             clipboard.setPrimaryClip(ClipData.newPlainText("RebirthRoot log", text));

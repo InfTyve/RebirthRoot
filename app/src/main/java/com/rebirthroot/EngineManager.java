@@ -290,11 +290,15 @@ public final class EngineManager {
             String error = null;
             boolean actuallyStarted = false;
             try {
-                installAsset(current, "pwn_stage", EXPLOIT_PATH);
-                installAsset(current, "root_payload", PAYLOAD_PATH);
-                installAsset(current, "rebirth_su", SU_HELPER_PATH);
-                actuallyStarted = current.startExploit(EXPLOIT_PATH, PAYLOAD_PATH, pendingPasses);
-                if (!actuallyStarted) error = "Engine refused to start";
+                if (current.isPwnStageAlive()) {
+                    error = "Previous attempt is still running — reboot required";
+                } else {
+                    installAsset(current, "pwn_stage", EXPLOIT_PATH);
+                    installAsset(current, "root_payload", PAYLOAD_PATH);
+                    installAsset(current, "rebirth_su", SU_HELPER_PATH);
+                    actuallyStarted = current.startExploit(EXPLOIT_PATH, PAYLOAD_PATH, pendingPasses);
+                    if (!actuallyStarted) error = "Engine refused to start";
+                }
             } catch (Throwable t) {
                 error = "Install/start failed: " + t;
             }
@@ -515,8 +519,35 @@ public final class EngineManager {
             return "SU_ERROR: " + t;
         }
     }
+    public String runShellCommandBlocking(String command) {
+        final IRebirthService current = service;
+        if (current == null) return "SHELL_ERROR: engine service not connected";
+        try {
+            return current.runShellCommand(command);
+        } catch (Throwable t) {
+            return "SHELL_ERROR: " + t;
+        }
+    }
 
     public boolean isKernelSuLoaded() { return ksuLoaded; }
+    public boolean isPwnStageAlive() {
+        IRebirthService current = service;
+        if (current == null) return false;
+        try {
+            return current.isPwnStageAlive();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+    public float getLoad1() {
+        IRebirthService current = service;
+        if (current == null) return -1f;
+        try {
+            return current.getLoad1();
+        } catch (Throwable t) {
+            return -1f;
+        }
+    }
 
     public void runDiagnostics() {
         final IRebirthService current = service;

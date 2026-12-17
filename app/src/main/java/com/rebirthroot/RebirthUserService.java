@@ -1,10 +1,13 @@
 package com.rebirthroot;
 
 import android.content.Context;
+import android.system.ErrnoException;
 import android.system.Os;
+import android.system.OsConstants;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.IOException;
@@ -85,6 +88,37 @@ public class RebirthUserService extends IRebirthService.Stub {
     public boolean isKernelSuLoaded() {
         return new File("/sys/module/kernelsu").exists()
                 || readText("/proc/modules", 262144).contains("kernelsu ");
+    }
+
+    @Override
+    public boolean isPwnStageAlive() {
+        if (running && process != null && process.isAlive()) return true;
+        try {
+            FileDescriptor fd = Os.open("/data/local/tmp/rebirthroot/pwn_stage", OsConstants.O_WRONLY, 0);
+            Os.close(fd);
+            return false;
+        } catch (ErrnoException e) {
+            return e.errno == OsConstants.ETXTBSY;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    @Override
+    public float getLoad1() {
+        try {
+            String[] parts = readText("/proc/loadavg", 256).trim().split("\\s+");
+            return Float.parseFloat(parts[0]);
+        } catch (Throwable t) {
+            return -1f;
+        }
+    }
+
+    @Override
+    public String runShellCommand(String command) {
+        if (command == null || command.isEmpty()) return "SHELL_EMPTY";
+        if (command.length() > 16384) return "SHELL_TOO_LONG";
+        return runCommand(command);
     }
 
     @Override

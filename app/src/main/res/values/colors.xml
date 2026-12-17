@@ -2,16 +2,18 @@
     <color name="bg">#000000</color>
     <color name="surface">#0A0A0A</color>
     <color name="surface_high">#141414</color>
-    <color name="stroke">#262626</color>
-    <color name="text_primary">#F5F5F5</color>
-    <color name="text_secondary">#A3A3A3</color>
-    <color name="text_muted">#707070</color>
+    <color name="stroke">#333333</color>
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#D4D4D4</color>
+    <color name="text_muted">#9E9E9E</color>
     <color name="nothing_red">#D71920</color>
     <color name="nothing_red_bright">#FF3B45</color>
     <color name="nothing_red_dim">#4D080C</color>
     <color name="success_green">#3DDC84</color>
     <color name="white">#FFFFFF</color>
     <color name="black">#000000</color>
+    <color name="step_done_fill">#11291C</color>
+    <color name="terminal_text">#F2F2F2</color>
     <color name="ic_background">#D71920</color>
 
 </resources>

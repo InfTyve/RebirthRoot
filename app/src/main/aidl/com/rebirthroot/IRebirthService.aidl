@@ -15,4 +15,7 @@ interface IRebirthService {
     boolean rebootDevice() = 11;
     boolean isKernelSuLoaded() = 12;
     String runSuCommand(String command) = 13;
+    boolean isPwnStageAlive() = 14;
+    float getLoad1() = 15;
+    String runShellCommand(String command) = 16;
 }

@@ -8,3 +8,7 @@ local.properties
 exploit/pwn_stage
 exploit/root_payload
 app/.cxx/
+
+# Build outputs - ship these as GitHub Release assets, not in git
+*.apk
+*.aab
