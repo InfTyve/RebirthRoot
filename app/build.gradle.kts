@@ -8,7 +8,7 @@ android {
 
     defaultConfig {
         applicationId = "com.rebirthroot"
-        minSdk = 30
+        minSdk = 29
         targetSdk = 36
         versionCode = 9
         versionName = "1.1"

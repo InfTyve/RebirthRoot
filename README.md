@@ -28,7 +28,7 @@ Release: **v1.1** (versionCode 9)
 - **Inline Root terminal** — shown as a bottom tab when rooted. Tap the terminal, type at the `$` prompt and press the keyboard's Send arrow. Quick commands stay in the strip above; each command currently runs in a fresh root shell.
 - **Device info in the log** — the device model, Android/API, kernel, ABI, SELinux state, selected manager and app version are prepended to the exploit log.
 - **Reliability updates** — up to 8 race passes, failed-boot state persists until reboot, and an active/leftover `pwn_stage` blocks another attempt.
-- **minSdk 30** — installs on Android 11+; the exploit itself is still kernel-specific and only validated on the tested kernel below.
+- **minSdk 29** — installs on Android 10+; the exploit itself is still kernel-specific and only validated on the tested kernel below.
 
 ## Tested on
 
